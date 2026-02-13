@@ -1,0 +1,159 @@
+`timescale 1ns / 1ps
+//////////////////////////////////////////////////////////////////////////////////
+// Company: 
+// Engineer: 
+// 
+// Create Date: 01/07/2026 11:08:21 AM
+// Design Name: 
+// Module Name: lcd_controller
+// Project Name: 
+// Target Devices: 
+// Tool Versions: 
+// Description: 
+// 
+// Dependencies: 
+// 
+// Revision:
+// Revision 0.01 - File Created
+// Additional Comments:
+// 
+//////////////////////////////////////////////////////////////////////////////////
+
+module ili9341_spi_robot_face (
+    input  wire        clk,        // 50MHz 시스템 클럭
+    input  wire        rst_n,      // 시스템 리셋
+    output reg         lcd_sck,    // 직렬 클럭 (SCK)
+    output reg         lcd_sdi,    // 직렬 데이터 (SDI/SDA)
+    output reg         lcd_dc,     // 데이터(1)/명령어(0) 선택 (DC)
+    output reg         lcd_reset,  // 하드웨어 리셋 (RESET)
+    output reg         lcd_cs,     // 칩 선택 (CS)
+    output wire        lcd_led     // 백라이트 제어 (LED)
+);
+
+    assign lcd_led = 1'b1; // 백라이트 항상 켜짐
+
+    // 상태 정의
+    localparam IDLE      = 4'd0,
+               RESET     = 4'd1,
+               DELAY     = 4'd2,
+               INIT      = 4'd3,
+               SET_ADDR  = 4'd4,
+               RAM_WRITE = 4'd5,
+               DRAW      = 4'd6,
+               SEND_BYTE = 4'd7, // 8비트 시리얼 전송 상태
+               DONE      = 4'd8;
+
+    reg [3:0]  state, return_state;
+    reg [31:0] delay_cnt;
+    reg [15:0] ms_counter;
+    reg [7:0]  send_data;    // 전송할 8비트 데이터 버퍼
+    reg [3:0]  bit_cnt;      // 비트 카운터 (0~7)
+    reg [8:0]  x_cnt;        // 0~239
+    reg [9:0]  y_cnt;        // 0~319
+    reg [7:0]  step;
+    reg        tick_1ms;
+
+    // 1ms 타이밍 발생기 (120ms 대기 등 소스 사양 준수) [5]
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin ms_counter <= 0; tick_1ms <= 0; end
+        else if (ms_counter >= 49999) begin ms_counter <= 0; tick_1ms <= 1; end
+        else begin ms_counter <= ms_counter + 1; tick_1ms <= 0; end
+    end
+
+    // 메인 상태 머신
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state <= RESET; lcd_reset <= 1; lcd_cs <= 1; lcd_sck <= 0;
+            bit_cnt <= 0; x_cnt <= 0; y_cnt <= 0; step <= 0;
+        end else begin
+            case (state)
+                RESET: begin 
+                    lcd_reset <= 1'b0; // 리셋 펄스 최소 10us 준수 [5]
+                    if (tick_1ms) begin lcd_reset <= 1; state <= DELAY; delay_cnt <= 0; return_state <= INIT; end
+                end
+
+                DELAY: if (tick_1ms) begin // 리셋 후 120ms 대기 [5]
+                    if (delay_cnt >= 120) begin delay_cnt <= 0; state <= return_state; end
+                    else delay_cnt <= delay_cnt + 1;
+                end
+
+                INIT: begin
+                    lcd_dc <= 0; // 명령어 모드
+                    case (step)
+                        0: begin send_data <= 8'h01; state <= SEND_BYTE; end // Soft Reset
+                        1: begin send_data <= 8'h11; state <= SEND_BYTE; end // Sleep Out
+                        2: begin lcd_dc <= 0; send_data <= 8'h3A; state <= SEND_BYTE; end // Pixel Format
+                        3: begin lcd_dc <= 1; send_data <= 8'h55; state <= SEND_BYTE; end // 16-bit RGB565 [6]
+                        4: begin lcd_dc <= 0; send_data <= 8'h29; state <= SEND_BYTE; end // Display ON
+                        default: begin state <= SET_ADDR; step <= 0; end
+                    endcase
+                    step <= step + 1;
+                end
+
+                SET_ADDR: begin // 240x320 영역 설정 [7, 8]
+                    lcd_dc <= 0;
+                    case (step)
+                        0: begin send_data <= 8'h2A; state <= SEND_BYTE; end // Column
+                        1: begin lcd_dc <= 1; send_data <= 8'h00; state <= SEND_BYTE; end
+                        2: begin lcd_dc <= 1; send_data <= 8'hEF; state <= SEND_BYTE; end
+                        3: begin lcd_dc <= 0; send_data <= 8'h2B; state <= SEND_BYTE; end // Page
+                        4: begin lcd_dc <= 1; send_data <= 8'h00; state <= SEND_BYTE; end
+                        5: begin lcd_dc <= 1; send_data <= 8'h01; state <= SEND_BYTE; end
+                        6: begin lcd_dc <= 1; send_data <= 8'h3F; state <= SEND_BYTE; end
+                        default: begin state <= RAM_WRITE; step <= 0; end
+                    endcase
+                    step <= step + 1;
+                end
+
+                RAM_WRITE: begin
+                    lcd_dc <= 0; send_data <= 8'h2C; state <= SEND_BYTE; // Memory Write [9]
+                    return_state <= DRAW;
+                end
+
+                DRAW: begin
+                    lcd_dc <= 1;
+                    // 로봇 얼굴 좌표 (눈/입 흰색, 나머지 검정)
+                    if (((x_cnt >= 40 && x_cnt <= 90) && (y_cnt >= 60 && y_cnt <= 110)) || // 눈
+                        ((x_cnt >= 150 && x_cnt <= 200) && (y_cnt >= 60 && y_cnt <= 110)) || 
+                        ((x_cnt >= 70 && x_cnt <= 170) && (y_cnt >= 200 && y_cnt <= 240)))   // 입
+                        send_data <= (step == 0) ? 8'hFF : 8'hFF; // 흰색 상/하위 바이트
+                    else
+                        send_data <= 8'h00; // 검은색 배경
+
+                    state <= SEND_BYTE;
+                    if (step == 1) begin // 16비트(2바이트) 전송 완료 후 좌표 이동
+                        step <= 0;
+                        if (x_cnt >= 239) begin x_cnt <= 0;
+                            if (y_cnt >= 319) state <= DONE; else y_cnt <= y_cnt + 1;
+                        end else x_cnt <= x_cnt + 1;
+                    end else step <= step + 1;
+                    return_state <= DRAW;
+                end
+
+                SEND_BYTE: begin // 4라인 SPI 8비트 전송 로직 [10]
+                    lcd_cs <= 0;
+                    if (delay_cnt == 0) begin
+                        lcd_sck <= 0;
+                        lcd_sdi <= send_data[7 - bit_cnt];
+                        delay_cnt <= delay_cnt + 1; // 카운트 증가
+                    end else if (delay_cnt == 2) begin
+                        lcd_sck <= 1;
+                        delay_cnt <= delay_cnt + 1; // 카운트 증가
+                    end else if (delay_cnt == 4) begin
+                        delay_cnt <= 0; // 여기서 0으로 초기화되므로 아래 증가 로직을 타지 않게 함
+                        if (bit_cnt == 7) begin
+                            bit_cnt <= 0; 
+                            state <= return_state; // 명확하게 return_state로 할당
+                        end else begin
+                            bit_cnt <= bit_cnt + 1;
+                        end
+                    end else begin
+                        delay_cnt <= delay_cnt + 1; // 그 외의 경우 증가
+                    end
+                end
+
+                DONE: lcd_cs <= 1;
+            endcase
+        end
+    end
+endmodule
